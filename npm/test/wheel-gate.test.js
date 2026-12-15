@@ -139,7 +139,7 @@ test("a lock whose launcher is gone is taken over at once", () => {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a lock with no owner yet is waited for while fresh, and taken over once 15 minutes old (crashed before writing it)", () => {
+test("a lock with no owner record is waited for while fresh, and taken over once 15 minutes old", () => {
   const root = lockRoot();
   try {
     fs.mkdirSync(lockDir(root));
@@ -217,5 +217,52 @@ test("review: two waiters taking over the same dead lock never remove the lock t
     }), /waiting for the other waiter/);
     assert.equal(fs.readFileSync(path.join(lockDir(root), "owner"), "utf8"), theirs, "the other waiter's lock is still in place");
     assert.deepEqual(fs.readdirSync(root).filter((n) => n.includes(".stale-")), [], "nothing left aside");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// review (aef699c) notes: the start time reads the same whatever the waiter's TZ; a zombie holder is gone; a holder
+// already seen running is re-read only every 30 s; a new lock never exists without its owner record.
+test("review: the holder's start time reads the same under any TZ", () => {
+  const before = process.env.TZ;
+  try {
+    process.env.TZ = "Asia/Tokyo"; const a = processStart(process.pid);
+    process.env.TZ = "America/Los_Angeles"; const b = processStart(process.pid);
+    assert.ok(a); assert.equal(a, b);
+  } finally { if (before === undefined) delete process.env.TZ; else process.env.TZ = before; }
+});
+
+test("review: a holder that exited but is not yet reaped (zombie) is gone", { skip: process.platform !== "linux" }, async () => {
+  const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 10"], { stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    const pid = Number(await new Promise((resolve) => parent.stdout.once("data", (d) => resolve(String(d).trim()))));
+    let state = "";
+    for (let i = 0; i < 100 && state !== "Z"; i++) {
+      try { const st = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); state = st.slice(st.lastIndexOf(")") + 2)[0]; } catch (_) {}
+      if (state !== "Z") await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(state, "Z", "the child is a zombie");
+    const st = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const start = `linux:${st.slice(st.lastIndexOf(")") + 2).split(" ")[19]}`; // its real start time: same pid, same process
+    assert.equal(holderAlive({ pid, start }), false);
+    assert.equal(holderAlive({ pid }), false);
+  } finally { parent.kill(); }
+});
+
+test("review: a holder already seen running is not re-read on every poll, and is again after 30 s", () => {
+  const rec = { pid: process.pid, start: processStart(process.pid), text: "me" };
+  const memo = {};
+  assert.equal(holderAlive(rec, memo), true);
+  assert.equal(memo.text, "me");
+  assert.equal(holderAlive({ ...rec, start: "changed" }, memo), true, "within 30 s the start time is not re-read");
+  memo.at -= 31 * 1000;
+  assert.equal(holderAlive({ ...rec, start: "changed" }, memo), false, "after 30 s it is, and a changed start is caught");
+});
+
+test("review: a new lock exists only with its owner record inside", () => {
+  const root = lockRoot();
+  try {
+    const seen = withLock(root, () => fs.readdirSync(root).sort());
+    assert.deepEqual(seen, [path.basename(lockDir(root))], "no half-made lock or temp dir left beside it");
+    assert.deepEqual(fs.readdirSync(root), [], "released");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

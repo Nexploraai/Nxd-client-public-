@@ -73,14 +73,15 @@ function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
     if (process.platform === "linux") {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // field 22 = start time in clock ticks since boot
-      const v = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-      return v ? `linux:${v}` : null;
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // field 3 = state, field 22 = start time in ticks since boot
+      const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (f[0] === "Z" || f[0] === "X") return "gone"; // exited, not yet reaped: not running anything
+      return f[19] ? `linux:${f[19]}` : null;
     }
     const r = isWin
       ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
           `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`], { encoding: "utf8", windowsHide: true })
-      : spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+      : spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
     const v = r.status === 0 && !r.error ? r.stdout.trim() : "";
     return v ? `${isWin ? "win" : "ps"}:${v}` : null;
   } catch (_) { return null; }
@@ -90,12 +91,20 @@ function processStart(pid) {
  *  A pid that is gone is not. A pid now running a process that started at another time is a reused pid: not the holder.
  *  When the start time cannot be read, a pid running something that is not node is a reused pid; anything still unsure
  *  counts as running: we wait, never steal. */
-function holderAlive(holder) {
+function holderAlive(holder, memo) {
   const pid = holder && holder.pid;
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); } catch (e) { if (e.code !== "EPERM") return false; }
+  // The start time of a holder already seen running is re-read only every 30 s (on Windows it costs a PowerShell start);
+  // the cheap pid check above still runs on every poll.
+  if (memo && memo.text === holder.text && Date.now() - memo.at < 30 * 1000) return true;
   const now = processStart(pid);
-  if (holder.start && now) return now === holder.start;
+  if (now === "gone") return false;
+  if (holder.start && now) {
+    const same = now === holder.start;
+    if (same && memo) { memo.text = holder.text; memo.at = Date.now(); }
+    return same;
+  }
   if (isWin) return true;
   const r = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
   if (r.status !== 0 || r.error) return r.status === 1 ? false : true;
@@ -114,27 +123,37 @@ function readOwner(file) {
 function withLock(root, fn, opts = {}) {
   const lock = path.join(root, `.lock-${VERSION}`);
   const owner = path.join(lock, "owner");
-  const alive = opts.holderAlive || holderAlive;
+  const memo = {};
+  const alive = opts.holderAlive || ((h) => holderAlive(h, memo));
   const wait = opts.sleep || sleep;
   const now = opts.now || Date.now;
+  const me = JSON.stringify({ pid: process.pid, start: processStart(process.pid), id: require("crypto").randomBytes(8).toString("hex") });
   for (;;) {
-    try { fs.mkdirSync(lock); break; } catch (e) {
-      if (e.code !== "EEXIST") throw e;
+    // The lock appears with its owner record already inside (built aside, then renamed into place in one step), so no
+    // waiter ever sees a lock without its holder, and no waiter can move it aside before its record is written.
+    let taken = false;
+    if (!fs.existsSync(lock)) {
+      const fresh = fs.mkdtempSync(`${lock}.new-`);
+      fs.writeFileSync(path.join(fresh, "owner"), me);
+      try { fs.renameSync(fresh, lock); taken = true; } catch (e) {
+        fs.rmSync(fresh, { recursive: true, force: true });
+        if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(e.code)) throw e;
+      }
+    }
+    if (taken) break;
+    {
       const held = readOwner(owner);
       let stale = false;
       try {
-        // A lock with no owner yet is a launcher between taking it and writing its record; only one left like that for
-        // 15 minutes (it crashed in between) is stale.
+        // A lock with no readable record was not made by this launcher (or was damaged); one left like that for 15 minutes
+        // is stale.
         stale = held ? !alive(held) : now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000;
       } catch (_) {}
       if (stale && takeOver(lock, held)) continue;
       wait(500);
     }
   }
-  const me = JSON.stringify({ pid: process.pid, start: processStart(process.pid), id: require("crypto").randomBytes(8).toString("hex") });
   try {
-    fs.writeFileSync(`${owner}.tmp`, me);
-    fs.renameSync(`${owner}.tmp`, owner);
     return fn();
   } finally {
     // Release only our own lock: never one another launcher holds.
@@ -153,7 +172,9 @@ function takeOver(lock, held) {
     fs.rmSync(aside, { recursive: true, force: true });
     return true;
   }
-  try { fs.renameSync(aside, lock); } catch (_) {}
+  // Put it back. Only if a third launcher took the free lock in that instant does this fail; the moved lock is then
+  // removed rather than left behind (its holder releases only its own lock, so it never removes the third one's).
+  try { fs.renameSync(aside, lock); } catch (_) { fs.rmSync(aside, { recursive: true, force: true }); }
   return false;
 }
 
