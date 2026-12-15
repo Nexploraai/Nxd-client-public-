@@ -242,7 +242,8 @@ test("review: a holder that exited but is not yet reaped (zombie) is gone", { sk
     }
     assert.equal(state, "Z", "the child is a zombie");
     const st = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const start = `linux:${st.slice(st.lastIndexOf(")") + 2).split(" ")[19]}`; // its real start time: same pid, same process
+    const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const start = `linux:${boot}:${st.slice(st.lastIndexOf(")") + 2).split(" ")[19]}`; // its real identity: same pid, same process
     assert.equal(holderAlive({ pid, start }), false);
     assert.equal(holderAlive({ pid }), false);
   } finally { parent.kill(); }
@@ -264,5 +265,25 @@ test("review: a new lock exists only with its owner record inside", () => {
     const seen = withLock(root, () => fs.readdirSync(root).sort());
     assert.deepEqual(seen, [path.basename(lockDir(root))], "no half-made lock or temp dir left beside it");
     assert.deepEqual(fs.readdirSync(root), [], "released");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// review (8625c21, Master - Gemini): on Linux the start is ticks since boot and the lock survives a reboot, so after a
+// reboot a reused pid could show the old holder's tick count. The identity carries the boot id; another boot is gone.
+test("review: on Linux a holder from another boot (same pid, same start ticks) is gone", { skip: process.platform !== "linux" }, () => {
+  const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const st = fs.readFileSync(`/proc/${process.pid}/stat`, "utf8");
+  const ticks = st.slice(st.lastIndexOf(")") + 2).split(" ")[19];
+  assert.equal(processStart(process.pid), `linux:${boot}:${ticks}`, "the identity is boot id + start ticks");
+  assert.equal(holderAlive({ pid: process.pid, start: `linux:${boot}:${ticks}` }), true, "same boot, same ticks: the holder");
+  const otherBoot = boot.replace(/^./, (c) => (c === "0" ? "1" : "0"));
+  assert.equal(holderAlive({ pid: process.pid, start: `linux:${otherBoot}:${ticks}` }), false, "another boot: not the holder");
+  const root = lockRoot();
+  try {
+    fs.mkdirSync(lockDir(root));
+    fs.writeFileSync(path.join(lockDir(root), "owner"), JSON.stringify({ pid: process.pid, start: `linux:${otherBoot}:${ticks}`, id: "last-boot" }));
+    let waits = 0;
+    assert.equal(withLock(root, () => "ran", { sleep: () => { if (++waits > 3) throw new Error("waited on a holder from another boot"); } }), "ran");
+    assert.equal(waits, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
