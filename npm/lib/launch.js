@@ -69,12 +69,12 @@ function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0
 
 function withLock(root, fn) {
   const lock = path.join(root, `.lock-${VERSION}`);
-  const deadline = Date.now() + 10 * 60 * 1000;
+  // Wait for the other install, however long it takes: no deadline (the old 10-minute one gave up BEFORE a crashed
+  // holder's lock counted as stale at 15 minutes, so a slow first install or a crash could only end in an error).
   for (;;) {
     try { fs.mkdirSync(lock); break; } catch (e) {
       if (e.code !== "EEXIST") throw e;
       try { if (Date.now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000) { fs.rmdirSync(lock); continue; } } catch (_) {}
-      if (Date.now() > deadline) die(`timed out waiting for install lock ${lock}`);
       sleep(500);
     }
   }
