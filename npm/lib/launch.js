@@ -67,18 +67,43 @@ function checkPrivate(dir) {
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
-function withLock(root, fn) {
+/** Is the launcher that holds the install lock still running? A pid that is gone, or now belongs to something that is not
+ *  a node process (a reused pid), is not. Unsure (no `ps`, another user's process) counts as running: we wait, never steal. */
+function holderAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); } catch (e) { return e.code === "EPERM"; }
+  if (isWin) return true;
+  const r = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  if (r.status !== 0 || r.error) return r.status === 1 ? false : true;
+  return /node/i.test(r.stdout);
+}
+
+/** Run `fn` while holding the install lock. Waits for another launcher's install however long it takes (no deadline);
+ *  the lock is taken over only when its holder is gone, never because it is slow. `opts` is for tests. */
+function withLock(root, fn, opts = {}) {
   const lock = path.join(root, `.lock-${VERSION}`);
-  // Wait for the other install, however long it takes: no deadline (the old 10-minute one gave up BEFORE a crashed
-  // holder's lock counted as stale at 15 minutes, so a slow first install or a crash could only end in an error).
+  const owner = path.join(lock, "owner");
+  const alive = opts.holderAlive || holderAlive;
+  const wait = opts.sleep || sleep;
+  const now = opts.now || Date.now;
   for (;;) {
     try { fs.mkdirSync(lock); break; } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000) { fs.rmdirSync(lock); continue; } } catch (_) {}
-      sleep(500);
+      let pid = null;
+      try { pid = Number(fs.readFileSync(owner, "utf8").trim()); } catch (_) {}
+      try {
+        // A lock with no owner yet is a launcher between taking it and writing its pid; only one left like that for
+        // 15 minutes (it crashed in between) is stale.
+        const stale = pid !== null ? !alive(pid) : now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000;
+        if (stale) { fs.rmSync(lock, { recursive: true, force: true }); continue; }
+      } catch (_) {}
+      wait(500);
     }
   }
-  try { return fn(); } finally { try { fs.rmdirSync(lock); } catch (_) {} }
+  try {
+    fs.writeFileSync(owner, String(process.pid));
+    return fn();
+  } finally { try { fs.rmSync(lock, { recursive: true, force: true }); } catch (_) {} }
 }
 
 function install(py, root, venv) {
@@ -139,4 +164,4 @@ function run(entry) {
   });
 }
 
-module.exports = { run };
+module.exports = { run, withLock, holderAlive };
