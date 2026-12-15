@@ -67,7 +67,8 @@ function checkPrivate(dir) {
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
-/** When a process started, as the OS reports it: an identity that a later process reusing the same pid will not share.
+/** When a process started, as the OS reports it: an identity that a later process reusing the same pid will not share,
+ *  in this boot or any later one (Linux: boot id + start ticks; macOS/BSD and Windows report wall-clock start times).
  *  null when it cannot be read (no such process, no permission, no tool). Same source for the holder and the waiter. */
 function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -76,7 +77,10 @@ function processStart(pid) {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // field 3 = state, field 22 = start time in ticks since boot
       const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
       if (f[0] === "Z" || f[0] === "X") return "gone"; // exited, not yet reaped: not running anything
-      return f[19] ? `linux:${f[19]}` : null;
+      // Ticks count from boot, and the lock outlives a reboot (it is in the user cache): the boot id makes the identity
+      // absolute, so a pid reused after a reboot with the same tick count is still not the holder.
+      const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      return f[19] && boot ? `linux:${boot}:${f[19]}` : null;
     }
     const r = isWin
       ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
