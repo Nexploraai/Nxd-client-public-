@@ -8,6 +8,10 @@
     "nxd": "bin/nxd.js",
     "nxd-mcp": "bin/nxd-mcp.js"
   },
+  "scripts": {
+    "test": "node --test",
+    "prepublishOnly": "node scripts/wheel-gate.js"
+  },
   "files": [
     "bin/",
     "lib/",
