@@ -67,15 +67,46 @@ function checkPrivate(dir) {
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
-/** Is the launcher that holds the install lock still running? A pid that is gone, or now belongs to something that is not
- *  a node process (a reused pid), is not. Unsure (no `ps`, another user's process) counts as running: we wait, never steal. */
-function holderAlive(pid) {
+/** When a process started, as the OS reports it: an identity that a later process reusing the same pid will not share.
+ *  null when it cannot be read (no such process, no permission, no tool). Same source for the holder and the waiter. */
+function processStart(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === "linux") {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // field 22 = start time in clock ticks since boot
+      const v = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      return v ? `linux:${v}` : null;
+    }
+    const r = isWin
+      ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`], { encoding: "utf8", windowsHide: true })
+      : spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+    const v = r.status === 0 && !r.error ? r.stdout.trim() : "";
+    return v ? `${isWin ? "win" : "ps"}:${v}` : null;
+  } catch (_) { return null; }
+}
+
+/** Is the launcher that holds the install lock still running? `holder` is the lock's owner record {pid, start}.
+ *  A pid that is gone is not. A pid now running a process that started at another time is a reused pid: not the holder.
+ *  When the start time cannot be read, a pid running something that is not node is a reused pid; anything still unsure
+ *  counts as running: we wait, never steal. */
+function holderAlive(holder) {
+  const pid = holder && holder.pid;
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch (e) { return e.code === "EPERM"; }
+  try { process.kill(pid, 0); } catch (e) { if (e.code !== "EPERM") return false; }
+  const now = processStart(pid);
+  if (holder.start && now) return now === holder.start;
   if (isWin) return true;
   const r = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
   if (r.status !== 0 || r.error) return r.status === 1 ? false : true;
   return /node/i.test(r.stdout);
+}
+
+/** The lock's owner record, or null while its holder has not written it yet. A bare pid is read as {pid}. */
+function readOwner(file) {
+  let text; try { text = fs.readFileSync(file, "utf8").trim(); } catch (_) { return null; }
+  try { const o = JSON.parse(text); if (o && typeof o === "object") return { ...o, text }; return { pid: o, text }; }
+  catch (_) { return null; }
 }
 
 /** Run `fn` while holding the install lock. Waits for another launcher's install however long it takes (no deadline);
@@ -89,21 +120,41 @@ function withLock(root, fn, opts = {}) {
   for (;;) {
     try { fs.mkdirSync(lock); break; } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      let pid = null;
-      try { pid = Number(fs.readFileSync(owner, "utf8").trim()); } catch (_) {}
+      const held = readOwner(owner);
+      let stale = false;
       try {
-        // A lock with no owner yet is a launcher between taking it and writing its pid; only one left like that for
+        // A lock with no owner yet is a launcher between taking it and writing its record; only one left like that for
         // 15 minutes (it crashed in between) is stale.
-        const stale = pid !== null ? !alive(pid) : now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000;
-        if (stale) { fs.rmSync(lock, { recursive: true, force: true }); continue; }
+        stale = held ? !alive(held) : now() - fs.statSync(lock).mtimeMs > 15 * 60 * 1000;
       } catch (_) {}
+      if (stale && takeOver(lock, held)) continue;
       wait(500);
     }
   }
+  const me = JSON.stringify({ pid: process.pid, start: processStart(process.pid), id: require("crypto").randomBytes(8).toString("hex") });
   try {
-    fs.writeFileSync(owner, String(process.pid));
+    fs.writeFileSync(`${owner}.tmp`, me);
+    fs.renameSync(`${owner}.tmp`, owner);
     return fn();
-  } finally { try { fs.rmSync(lock, { recursive: true, force: true }); } catch (_) {} }
+  } finally {
+    // Release only our own lock: never one another launcher holds.
+    try { const o = readOwner(owner); if (!o || o.text === me) fs.rmSync(lock, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+/** Remove a stale lock without ever removing a live one. The lock is first moved aside (atomic: of two waiters taking over
+ *  the same dead lock, one moves it), then checked: if what was moved is not the lock judged stale (another waiter already
+ *  replaced it with its own), it is put back. True when the caller should retry taking the lock now. */
+function takeOver(lock, held) {
+  const aside = `${lock}.stale-${process.pid}-${require("crypto").randomBytes(4).toString("hex")}`;
+  try { fs.renameSync(lock, aside); } catch (e) { return e.code === "ENOENT"; }
+  const moved = readOwner(path.join(aside, "owner"));
+  if ((moved ? moved.text : null) === (held ? held.text : null)) {
+    fs.rmSync(aside, { recursive: true, force: true });
+    return true;
+  }
+  try { fs.renameSync(aside, lock); } catch (_) {}
+  return false;
 }
 
 function install(py, root, venv) {
@@ -164,4 +215,4 @@ function run(entry) {
   });
 }
 
-module.exports = { run, withLock, holderAlive };
+module.exports = { run, withLock, holderAlive, processStart };

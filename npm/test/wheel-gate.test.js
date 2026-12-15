@@ -6,13 +6,13 @@
 //
 // Run (in npm/): node --test
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { missingWheels, wheelTags, coversPython, releasedPythons } = require("../scripts/wheel-gate");
-const { withLock } = require("../lib/launch");
+const { withLock, holderAlive, processStart } = require("../lib/launch");
 
 const fixturePath = (name) => path.join(__dirname, "fixtures", name);
 const pypi = (v) => require(fixturePath(`pypi-nxd-${v}.json`)).urls;
@@ -150,13 +150,72 @@ test("a lock with no owner yet is waited for while fresh, and taken over once 15
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("the lock records its holder's pid while held, and a real dead pid is seen as gone", () => {
+test("the lock records its holder's pid and start time while held, and a real dead pid is seen as gone", () => {
   const root = lockRoot();
   try {
-    assert.equal(withLock(root, () => fs.readFileSync(path.join(lockDir(root), "owner"), "utf8")), String(process.pid));
-    const { holderAlive } = require("../lib/launch");
-    assert.equal(holderAlive(process.pid), true);
+    const rec = JSON.parse(withLock(root, () => fs.readFileSync(path.join(lockDir(root), "owner"), "utf8")));
+    assert.equal(rec.pid, process.pid);
+    assert.ok(rec.start, "the holder's start time is recorded");
+    assert.equal(rec.start, processStart(process.pid));
+    assert.equal(holderAlive(rec), true);
     const gone = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
-    assert.equal(holderAlive(gone), false);
+    assert.equal(holderAlive({ pid: gone, start: rec.start }), false);
+    assert.equal(fs.existsSync(lockDir(root)), false, "the lock is released");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// review (2660b25): a Ctrl+C'd first install leaves a lock whose pid is later reused by another live node process; the
+// next run must see that pid is not the holder (it started at another time) and take the lock, not wait forever.
+test("review: a lock whose pid now belongs to another live process (a reused pid) is taken over at once", () => {
+  const root = lockRoot();
+  const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  try {
+    const real = processStart(other.pid);
+    assert.ok(real, "the live process's start time is readable");
+    const reused = { pid: other.pid, start: real === "linux:1" ? "linux:2" : "linux:1" };
+    assert.equal(holderAlive(reused), false, "same pid, different start time: not the holder");
+    assert.equal(holderAlive({ pid: other.pid, start: real }), true, "same pid, same start time: the holder");
+    fs.mkdirSync(lockDir(root));
+    fs.writeFileSync(path.join(lockDir(root), "owner"), JSON.stringify({ ...reused, id: "dead" }));
+    let waits = 0;
+    assert.equal(withLock(root, () => "ran", { now: () => Date.now() + 60 * 60 * 1000, sleep: () => { if (++waits > 3) throw new Error("waited for a reused pid"); } }), "ran");
+    assert.equal(waits, 0);
+  } finally { other.kill(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("review: the real holder, still running, is waited for, however old its lock", () => {
+  const root = lockRoot();
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  try {
+    fs.mkdirSync(lockDir(root));
+    fs.writeFileSync(path.join(lockDir(root), "owner"), JSON.stringify({ pid: holder.pid, start: processStart(holder.pid), id: "live" }));
+    let waits = 0;
+    assert.throws(() => withLock(root, () => "ran", { now: () => Date.now() + 60 * 60 * 1000, sleep: () => { if (++waits >= 3) throw new Error("still waiting"); } }), /still waiting/);
+    assert.equal(waits, 3);
+    assert.match(fs.readFileSync(path.join(lockDir(root), "owner"), "utf8"), /"live"/, "the live holder's lock is untouched");
+  } finally { holder.kill(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("review: two waiters taking over the same dead lock never remove the lock the first one just took", () => {
+  const root = lockRoot();
+  try {
+    fs.mkdirSync(lockDir(root));
+    fs.writeFileSync(path.join(lockDir(root), "owner"), JSON.stringify({ pid: 424242, start: "linux:1", id: "dead" }));
+    let waits = 0;
+    const theirs = JSON.stringify({ pid: process.pid, start: processStart(process.pid), id: "other-waiter" });
+    assert.throws(() => withLock(root, () => "ran", {
+      holderAlive: (h) => {
+        if (h.id === "dead") { // while we judge the dead lock, the other waiter takes it over and holds it
+          fs.rmSync(lockDir(root), { recursive: true, force: true });
+          fs.mkdirSync(lockDir(root));
+          fs.writeFileSync(path.join(lockDir(root), "owner"), theirs);
+          return false;
+        }
+        return true;
+      },
+      sleep: () => { if (++waits >= 1) throw new Error("waiting for the other waiter"); },
+    }), /waiting for the other waiter/);
+    assert.equal(fs.readFileSync(path.join(lockDir(root), "owner"), "utf8"), theirs, "the other waiter's lock is still in place");
+    assert.deepEqual(fs.readdirSync(root).filter((n) => n.includes(".stale-")), [], "nothing left aside");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
